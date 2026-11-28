@@ -120,6 +120,11 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 10)]
     pub ping_timeout_secs: u64,
 
+    /// Maximum time in seconds to wait for a connection to the remote server.
+    /// Defaults to the operating system's connect timeout.
+    #[arg(long, value_name = "SECS")]
+    pub connect_timeout_secs: Option<u64>,
+
     /// Restrict the proxy to only forward tools whose name matches one of
     /// these glob patterns. May be specified multiple times; values may
     /// also be comma-separated. When omitted, every tool the remote
@@ -200,6 +205,10 @@ impl Cli {
         // to an instant timeout on every probe, so reject it up-front.
         if self.ping_interval_secs != 0 && self.ping_timeout_secs == 0 {
             anyhow::bail!("--ping-timeout-secs must be > 0 when keepalive pings are enabled");
+        }
+
+        if self.connect_timeout_secs == Some(0) {
+            anyhow::bail!("--connect-timeout-secs must be > 0");
         }
 
         Ok(())
@@ -314,6 +323,8 @@ mod tests {
             "9099",
             "--auth-timeout-secs",
             "42",
+            "--connect-timeout-secs",
+            "5",
             "--reset-auth",
             "https://example.com/mcp",
         ]);
@@ -327,6 +338,7 @@ mod tests {
         assert_eq!(cli.callback_host, "127.0.0.1");
         assert_eq!(cli.callback_port, Some(9099));
         assert_eq!(cli.auth_timeout_secs, 42);
+        assert_eq!(cli.connect_timeout_secs, Some(5));
         assert!(cli.reset_auth);
         assert!(!cli.allow_http);
     }
@@ -410,8 +422,21 @@ mod tests {
         assert!(!cli.no_auth);
         assert_eq!(cli.ping_interval_secs, 60);
         assert_eq!(cli.ping_timeout_secs, 10);
+        assert!(cli.connect_timeout_secs.is_none());
         assert!(cli.allow_tools.is_empty());
         assert!(cli.deny_tools.is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_zero_connect_timeout() {
+        let cli = cli_with(&["--connect-timeout-secs", "0", "https://example.com/mcp"]);
+        let err = cli
+            .validate()
+            .expect_err("zero --connect-timeout-secs must be rejected");
+        assert!(
+            err.to_string().contains("--connect-timeout-secs"),
+            "got: {err}"
+        );
     }
 
     #[test]
