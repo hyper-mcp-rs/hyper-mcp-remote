@@ -47,7 +47,7 @@ pub async fn acquire_auth_client(
     cred_key: &CredentialKey,
     headers: &HashMap<HeaderName, HeaderValue>,
 ) -> Result<AuthOutcome> {
-    let http_client = build_http_client()?;
+    let http_client = build_http_client(cli.connect_timeout_secs)?;
 
     // 0. Explicit opt-out: skip discovery and OAuth entirely. Useful for
     //    servers that 401 in non-spec-compliant ways (stateful session
@@ -559,15 +559,16 @@ fn cached_access_token_is_stale(cached: &rmcp::transport::auth::StoredCredential
     expires_in.as_secs().saturating_sub(elapsed) < REFRESH_BUFFER_SECS
 }
 
-fn build_http_client() -> Result<HttpClient> {
-    HttpClient::builder()
-        .user_agent(concat!(
-            "hyper-mcp-remote/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/hyper-mcp-rs/hyper-mcp-remote)"
-        ))
-        .build()
-        .context("failed to build HTTP client")
+fn build_http_client(connect_timeout_secs: Option<u64>) -> Result<HttpClient> {
+    let mut builder = HttpClient::builder().user_agent(concat!(
+        "hyper-mcp-remote/",
+        env!("CARGO_PKG_VERSION"),
+        " (+https://github.com/hyper-mcp-rs/hyper-mcp-remote)"
+    ));
+    if let Some(secs) = connect_timeout_secs {
+        builder = builder.connect_timeout(Duration::from_secs(secs));
+    }
+    builder.build().context("failed to build HTTP client")
 }
 
 #[cfg(test)]
@@ -723,7 +724,24 @@ mod tests {
 
     #[test]
     fn build_http_client_succeeds() {
-        let _c = build_http_client().expect("http client must build");
+        let _c = build_http_client(None).expect("http client must build");
+    }
+
+    #[tokio::test]
+    async fn build_http_client_connect_timeout_fails_fast_on_unreachable_host() {
+        let client = build_http_client(Some(1)).expect("http client must build");
+        let started = std::time::Instant::now();
+        let err = client
+            .get("http://192.0.2.1/mcp")
+            .send()
+            .await
+            .expect_err("non-routable address must not connect");
+        assert!(err.is_connect(), "expected a connect error, got: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "connect took {:?}, the 1s connect timeout was not applied",
+            started.elapsed()
+        );
     }
 
     // -- acquire_auth_client (anonymous path) -----------------------------
@@ -1133,7 +1151,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_client_id_passes_plain_id_through_without_network() {
-        let http = build_http_client().expect("http client");
+        let http = build_http_client(None).expect("http client");
         let id = resolve_client_id("11111111-2222-3333-4444-555555555555", &http)
             .await
             .expect("plain ID must resolve");
@@ -1167,7 +1185,7 @@ mod tests {
             "redirect_uris": ["http://127.0.0.1:9099/oauth/callback"],
         }))
         .await;
-        let http = build_http_client().expect("http client");
+        let http = build_http_client(None).expect("http client");
         let id = resolve_client_id(&url, &http).await.expect("CIMD resolve");
         assert_eq!(id, "entra-app-guid");
     }
@@ -1178,7 +1196,7 @@ mod tests {
             "client_name": "no id here",
         }))
         .await;
-        let http = build_http_client().expect("http client");
+        let http = build_http_client(None).expect("http client");
         let err = resolve_client_id(&url, &http)
             .await
             .expect_err("missing client_id field must error");
@@ -1192,7 +1210,7 @@ mod tests {
     async fn resolve_client_id_errors_on_http_failure() {
         // Nothing listening on this URL: fetch must fail, not silently
         // fall back to treating the URL string as a client ID.
-        let http = build_http_client().expect("http client");
+        let http = build_http_client(None).expect("http client");
         let err = resolve_client_id("http://127.0.0.1:1/client-metadata.json", &http)
             .await
             .expect_err("unreachable CIMD URL must error");

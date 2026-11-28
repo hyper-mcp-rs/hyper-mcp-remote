@@ -234,6 +234,7 @@ hyper-mcp-remote [OPTIONS] <SERVER_URL>
 | `--no-auth`                       | Skip OAuth discovery entirely; talk to the server anonymously (or with whatever `--header` values you supply). For non-spec-compliant servers — see *Anonymous (no-OAuth) servers* below. |
 | `--ping-interval-secs <SECS>`     | Interval between MCP `ping` requests sent to the remote to keep its session alive. Set to `0` to disable. Default: `60`.                             |
 | `--ping-timeout-secs <SECS>`      | Per-ping timeout. A timed-out ping is logged but does not tear the session down — the transport remains the authority on liveness. Default: `10`.    |
+| `--connect-timeout-secs <SECS>`   | Max time to wait for a connection to the remote server. Default: the OS connect timeout. |
 | `--allow-tool <PATTERN>`          | Only forward tools whose name matches this glob pattern. Repeatable; values may also be comma-separated. See *Filtering the tool catalog* below.     |
 | `--deny-tool <PATTERN>`           | Drop tools whose name matches this glob pattern. Applied after `--allow-tool`. Repeatable; values may also be comma-separated.                       |
 | `-h`, `--help`                    | Print help.                                                                                                                                          |
