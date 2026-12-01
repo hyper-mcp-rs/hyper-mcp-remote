@@ -61,6 +61,23 @@ struct ProtectedResourceMetadata {
     scopes_supported: Vec<String>,
 }
 
+/// Minimal JSON-RPC `initialize` request used to probe an MCP endpoint.
+fn probe_initialize_body() -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "hyper-mcp-remote",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        },
+    })
+}
+
 /// Probe `server_url` to determine whether OAuth is required, and if so,
 /// where to authenticate.
 ///
@@ -74,10 +91,16 @@ pub async fn discover(
 ) -> Result<AuthRequirement> {
     tracing::debug!(server_url, "probing MCP server for auth requirements");
 
+    // Probe with the same kind of request a real MCP client sends first: an
+    // `initialize` POST. A plain GET is not representative: some servers
+    // answer GET with 405 yet require a token for POST (e.g. Firecrawl's
+    // `/v2/mcp-oauth` and Stape's GTM endpoint), so a GET-based probe would
+    // wrongly conclude that no authentication is needed.
     let resp = http_client
-        .get(server_url)
+        .post(server_url)
         .headers(to_header_map(headers))
         .header(http::header::ACCEPT, "application/json, text/event-stream")
+        .json(&probe_initialize_body())
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -88,8 +111,9 @@ pub async fn discover(
         || status == StatusCode::METHOD_NOT_ALLOWED
         || status == StatusCode::BAD_REQUEST
     {
-        // 2xx, 405 (server only takes POST for /mcp), or 400 ("missing
-        // session id") all indicate the server is reachable without auth.
+        // 2xx, 405 (endpoint does not accept POST), or 400 (rejected the
+        // minimal probe but reachable) all indicate the server is reachable
+        // without auth.
         tracing::debug!(%status, "server reachable without auth");
         return Ok(AuthRequirement::None);
     }
@@ -419,19 +443,27 @@ mod tests {
 
     use axum::Router;
     use axum::extract::State;
+    use axum::http::Method;
     use axum::http::{HeaderMap as AxumHeaderMap, StatusCode as AxumStatus};
     use axum::response::IntoResponse;
     use axum::routing::get;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// What the mock should return from `GET /mcp`.
+    /// What the mock should return from `/mcp`.
     enum ProbeBehavior {
         Ok,
         MethodNotAllowed,
         BadRequest,
-        Unauthorized { www_authenticate: Option<String> },
+        Unauthorized {
+            www_authenticate: Option<String>,
+        },
         ServerError,
+        /// GET answers 405 but POST (the MCP `initialize`) answers 401 with a
+        /// `WWW-Authenticate` challenge: the Firecrawl / GTM shape.
+        GetMethodNotAllowedPostUnauthorized {
+            www_authenticate: String,
+        },
     }
 
     struct MockState {
@@ -444,10 +476,25 @@ mod tests {
 
     async fn handle_probe(
         State(state): State<Arc<MockState>>,
+        method: Method,
         _headers: AxumHeaderMap,
     ) -> axum::response::Response {
+        if let ProbeBehavior::GetMethodNotAllowedPostUnauthorized { www_authenticate } =
+            &state.probe
+        {
+            if method == Method::GET {
+                return (AxumStatus::METHOD_NOT_ALLOWED, "nope").into_response();
+            }
+            let mut headers = AxumHeaderMap::new();
+            headers.insert(
+                "WWW-Authenticate",
+                www_authenticate.parse().expect("valid header"),
+            );
+            return (AxumStatus::UNAUTHORIZED, headers, "go away").into_response();
+        }
         match &state.probe {
             ProbeBehavior::Ok => (AxumStatus::OK, "hello").into_response(),
+            ProbeBehavior::GetMethodNotAllowedPostUnauthorized { .. } => unreachable!(),
             ProbeBehavior::MethodNotAllowed => {
                 (AxumStatus::METHOD_NOT_ALLOWED, "nope").into_response()
             }
@@ -481,7 +528,7 @@ mod tests {
     /// Spawn a mock MCP server and return its base URL.
     async fn spawn_mock(state: Arc<MockState>) -> (String, tokio::task::JoinHandle<()>) {
         let app = Router::new()
-            .route("/mcp", get(handle_probe))
+            .route("/mcp", get(handle_probe).post(handle_probe))
             .route("/.well-known/oauth-protected-resource/mcp", get(handle_prm))
             .route("/.well-known/oauth-protected-resource", get(handle_prm))
             .with_state(state);
@@ -500,6 +547,29 @@ mod tests {
 
     fn empty_headers() -> HashMap<HeaderName, HeaderValue> {
         HashMap::new()
+    }
+
+    /// Regression: a server that answers GET with 405 but requires a token for
+    /// POST (Firecrawl / GTM) must be detected as needing OAuth, not treated as
+    /// anonymous because of the 405.
+    #[tokio::test]
+    async fn discover_requires_oauth_when_get_is_405_but_post_is_401() {
+        let state = Arc::new(MockState {
+            probe: ProbeBehavior::GetMethodNotAllowedPostUnauthorized {
+                www_authenticate: r#"Bearer realm="OAuth", error="invalid_token""#.to_string(),
+            },
+            prm_body: None,
+            prm_hits: AtomicUsize::new(0),
+        });
+        let (base, _h) = spawn_mock(state).await;
+        let client = reqwest::Client::new();
+        let out = discover(&client, &format!("{base}/mcp"), &empty_headers(), None)
+            .await
+            .expect("discover");
+        assert!(
+            matches!(out, AuthRequirement::Required(_)),
+            "expected OAuth to be required, got {out:?}"
+        );
     }
 
     #[tokio::test]
