@@ -85,6 +85,19 @@ pub async fn acquire_auth_client(
         AuthRequirement::Required(d) => d,
     };
 
+    let client = authorize_discovered(cli, store, http_client, discovery).await?;
+    Ok(AuthOutcome::Authorized { client })
+}
+
+/// Run the token step for an OAuth-protected server: reuse cached credentials when
+/// they still work, otherwise run the interactive flow, and return a client that
+/// attaches tokens to every request.
+async fn authorize_discovered(
+    cli: &Cli,
+    store: Arc<SecureCredentialStore>,
+    http_client: HttpClient,
+    discovery: OAuthDiscovery,
+) -> Result<AuthClient<HttpClient>> {
     tracing::info!(
         authorization_server = %discovery.authorization_server,
         scopes = ?discovery.scopes,
@@ -124,9 +137,41 @@ pub async fn acquire_auth_client(
         }
     };
 
-    Ok(AuthOutcome::Authorized {
-        client: into_auth_client(state, http_client)?,
-    })
+    into_auth_client(state, http_client)
+}
+
+/// Everything needed to start OAuth after connecting. Used when a remote that looked
+/// anonymous at startup refuses the real MCP handshake with a `401` challenge.
+#[derive(Clone)]
+pub struct AuthFallback {
+    pub cli: Cli,
+    pub cred_key: CredentialKey,
+    pub headers: HashMap<HeaderName, HeaderValue>,
+}
+
+impl AuthFallback {
+    /// Run the OAuth flow described by `www_authenticate` and return an authorized
+    /// outcome that the transport can use.
+    pub async fn authorize_from_challenge(&self, www_authenticate: &str) -> Result<AuthOutcome> {
+        let http_client = build_http_client()?;
+        let store = Arc::new(SecureCredentialStore::new(&self.cred_key)?);
+        let requirement = discovery::requirement_from_challenge(
+            &http_client,
+            &self.cli.server_url,
+            Some(www_authenticate),
+            self.cli.resource.as_ref(),
+        )
+        .await
+        .context("failed to discover OAuth requirements from the 401 challenge")?;
+        let discovery = match requirement {
+            AuthRequirement::Required(d) => d,
+            AuthRequirement::None => {
+                anyhow::bail!("remote answered 401 with a challenge that does not require OAuth")
+            }
+        };
+        let client = authorize_discovered(&self.cli, store, http_client, discovery).await?;
+        Ok(AuthOutcome::Authorized { client })
+    }
 }
 
 /// Construct an `Unauthorized` [`OAuthState`] wired to our credential store.

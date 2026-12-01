@@ -73,6 +73,17 @@ async fn main() -> Result<()> {
         .await
         .context("failed to authenticate with remote MCP server")?;
 
+    // Anonymous startup can still meet a 401 on the real handshake; keep what is
+    // needed to run OAuth then, unless the user opted out of auth.
+    let fallback = match &auth_outcome {
+        auth::AuthOutcome::Anonymous { .. } if !cli.no_auth => Some(auth::AuthFallback {
+            cli: cli.clone(),
+            cred_key: cred_key.clone(),
+            headers: headers.clone(),
+        }),
+        _ => None,
+    };
+
     let transport = transport::build(&cli.server_url, headers, auth_outcome)
         .context("failed to build remote transport")?;
 
@@ -87,7 +98,7 @@ async fn main() -> Result<()> {
         tool_filter_active = !tool_filter.is_noop(),
         "Starting hyper-mcp-remote"
     );
-    let handler = ProxyHandler::new(transport, keepalive, tool_filter);
+    let handler = ProxyHandler::new(transport, keepalive, tool_filter, fallback);
     let ct = CancellationToken::new();
     let running =
         serve_directly_with_ct::<RoleServer, _, _, _, _>(handler, stdio(), None, ct.clone());

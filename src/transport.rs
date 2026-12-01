@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use anyhow::Result;
 use http::{HeaderName, HeaderValue};
 use reqwest::Client as HttpClient;
+use rmcp::service::ClientInitializeError;
 use rmcp::transport::auth::AuthClient;
+use rmcp::transport::streamable_http_client::StreamableHttpError;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -55,6 +57,27 @@ pub fn build(
             RemoteTransport::Authorized(StreamableHttpClientTransport::with_client(client, config))
         }
     })
+}
+
+/// If the MCP handshake failed because the remote answered `401` with a
+/// `WWW-Authenticate` challenge, return that challenge header value.
+///
+/// An anonymous probe can succeed while the real `initialize` is refused, so
+/// the proxy needs this signal to start OAuth at connect time instead of
+/// quitting.
+pub fn auth_challenge(err: &ClientInitializeError) -> Option<String> {
+    let ClientInitializeError::TransportError { error, .. } = err else {
+        return None;
+    };
+    match error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()?
+    {
+        StreamableHttpError::AuthRequired(required) => {
+            Some(required.www_authenticate_header.clone())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +125,37 @@ mod tests {
         );
         let t = build("http://127.0.0.1:8080/mcp", headers, anon_outcome()).expect("build");
         assert!(matches!(t, RemoteTransport::Anonymous(_)));
+    }
+
+    fn transport_error(inner: StreamableHttpError<reqwest::Error>) -> ClientInitializeError {
+        ClientInitializeError::TransportError {
+            error: rmcp::transport::DynamicTransportError::from_parts(
+                "streamable-http",
+                std::any::TypeId::of::<StreamableHttpClientTransport<reqwest::Client>>(),
+                Box::new(inner),
+            ),
+            context: "send initialize request".into(),
+        }
+    }
+
+    #[test]
+    fn auth_challenge_extracts_www_authenticate_from_initialize_failure() {
+        let header = r#"Bearer realm="OAuth", resource_metadata="https://example.com/prm""#;
+        let err = transport_error(StreamableHttpError::AuthRequired(
+            rmcp::transport::streamable_http_client::AuthRequiredError::new(header.to_string()),
+        ));
+        assert_eq!(auth_challenge(&err).as_deref(), Some(header));
+    }
+
+    #[test]
+    fn auth_challenge_ignores_other_transport_failures() {
+        let err = transport_error(StreamableHttpError::TransportChannelClosed);
+        assert_eq!(auth_challenge(&err), None);
+    }
+
+    #[test]
+    fn auth_challenge_ignores_non_transport_initialize_errors() {
+        let err = ClientInitializeError::ConnectionClosed("gone".to_string());
+        assert_eq!(auth_challenge(&err), None);
     }
 }

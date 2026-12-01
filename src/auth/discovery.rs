@@ -123,10 +123,27 @@ pub async fn discover(
         .get(http::header::WWW_AUTHENTICATE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let www_auth = www_auth_raw
-        .as_deref()
-        .map(parse_www_authenticate)
-        .unwrap_or_default();
+    requirement_from_challenge(
+        http_client,
+        server_url,
+        www_auth_raw.as_deref(),
+        resource_override,
+    )
+    .await
+}
+
+/// Turn a 401 `WWW-Authenticate` challenge into an OAuth requirement: find the
+/// protected resource metadata and the authorization server that issues tokens.
+///
+/// Shared by the startup probe in [`discover`] and by the runtime fallback that
+/// runs when a remote that looked anonymous refuses the real handshake.
+pub async fn requirement_from_challenge(
+    http_client: &reqwest::Client,
+    server_url: &str,
+    www_auth_raw: Option<&str>,
+    resource_override: Option<&url::Url>,
+) -> Result<AuthRequirement> {
+    let www_auth = www_auth_raw.map(parse_www_authenticate).unwrap_or_default();
 
     tracing::debug!(?www_auth, "parsed WWW-Authenticate header");
 

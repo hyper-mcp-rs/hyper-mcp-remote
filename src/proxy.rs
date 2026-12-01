@@ -53,8 +53,10 @@ use tokio::sync::OnceCell;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::AuthFallback;
 use crate::filter::ToolFilter;
-use crate::transport::RemoteTransport;
+use crate::transport::{self, RemoteTransport};
+use rmcp::service::ClientInitializeError;
 
 // ---------------------------------------------------------------------------
 // Keepalive configuration
@@ -286,6 +288,9 @@ pub struct ProxyHandler {
     /// and `call_tool` (so clients that cached an earlier listing or follow
     /// a server advertising `listChanged: false` can't bypass the filter).
     tool_filter: ToolFilter,
+    /// Used to start OAuth when the remote refuses an anonymous handshake with a
+    /// 401 challenge. `None` when OAuth is already in use or was disabled.
+    fallback: Option<AuthFallback>,
 }
 
 impl ProxyHandler {
@@ -295,12 +300,14 @@ impl ProxyHandler {
         transport: RemoteTransport,
         keepalive: KeepaliveConfig,
         tool_filter: ToolFilter,
+        fallback: Option<AuthFallback>,
     ) -> Self {
         Self {
             transport: Mutex::new(Some(transport)),
             remote: OnceCell::new(),
             keepalive,
             tool_filter,
+            fallback,
         }
     }
 
@@ -311,6 +318,43 @@ impl ProxyHandler {
             .get()
             .map(|r| &r.peer)
             .ok_or_else(|| internal_error("proxy session not yet initialized"))
+    }
+
+    /// Called when an anonymous connection's handshake is refused. If the refusal is a
+    /// `401` challenge and OAuth is available, run the OAuth flow and retry the handshake
+    /// with an authorized transport. Otherwise surface the original error.
+    async fn retry_with_oauth(
+        &self,
+        err: ClientInitializeError,
+        upstream: Peer<RoleServer>,
+        local_init: InitializeRequestParams,
+    ) -> Result<RunningService<RoleClient, RemoteClientHandler>, ErrorData> {
+        let (Some(challenge), Some(fallback)) = (
+            retry_challenge(&err, self.fallback.is_some()),
+            self.fallback.as_ref(),
+        ) else {
+            return Err(remote_error(err));
+        };
+        tracing::info!(
+            "remote refused the anonymous handshake with a 401 challenge; starting OAuth"
+        );
+        let outcome = fallback
+            .authorize_from_challenge(&challenge)
+            .await
+            .map_err(remote_error)?;
+        let RemoteTransport::Authorized(t) =
+            transport::build(&fallback.cli.server_url, fallback.headers.clone(), outcome)
+                .map_err(remote_error)?
+        else {
+            return Err(internal_error(
+                "OAuth fallback did not produce an authorized transport",
+            ));
+        };
+        let handler = RemoteClientHandler {
+            upstream,
+            proxied_info: build_proxied_client_info(local_init),
+        };
+        handler.serve(t).await.map_err(remote_error)
     }
 
     /// Connect to the remote MCP server, performing the MCP handshake on
@@ -335,16 +379,22 @@ impl ProxyHandler {
                         .ok_or_else(|| internal_error("remote transport already consumed"))?
                 };
 
-                let handler = RemoteClientHandler {
-                    upstream,
-                    proxied_info: build_proxied_client_info(local_init),
-                };
-
                 let running: RunningService<RoleClient, RemoteClientHandler> = match transport {
                     RemoteTransport::Anonymous(t) => {
-                        handler.serve(t).await.map_err(remote_error)?
+                        let handler = RemoteClientHandler {
+                            upstream: upstream.clone(),
+                            proxied_info: build_proxied_client_info(local_init.clone()),
+                        };
+                        match handler.serve(t).await {
+                            Ok(running) => running,
+                            Err(err) => self.retry_with_oauth(err, upstream, local_init).await?,
+                        }
                     }
                     RemoteTransport::Authorized(t) => {
+                        let handler = RemoteClientHandler {
+                            upstream,
+                            proxied_info: build_proxied_client_info(local_init),
+                        };
                         handler.serve(t).await.map_err(remote_error)?
                     }
                 };
@@ -732,6 +782,16 @@ fn internal_error(msg: impl Into<String>) -> ErrorData {
     ErrorData::new(ErrorCode::INTERNAL_ERROR, msg.into(), None)
 }
 
+/// The `WWW-Authenticate` challenge to retry with, if this handshake refusal should
+/// trigger an OAuth retry. Only a 401 challenge qualifies, and only when OAuth is
+/// available to answer it.
+fn retry_challenge(err: &ClientInitializeError, fallback_available: bool) -> Option<String> {
+    if !fallback_available {
+        return None;
+    }
+    transport::auth_challenge(err)
+}
+
 fn remote_error(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
@@ -752,6 +812,43 @@ fn upstream_error(e: impl std::fmt::Display) -> ErrorData {
 mod tests {
     use super::*;
     use rmcp::model::ProtocolVersion;
+    use rmcp::transport::DynamicTransportError;
+    use rmcp::transport::streamable_http_client::{
+        AuthRequiredError, StreamableHttpClientTransport, StreamableHttpError,
+    };
+
+    fn challenge_error() -> ClientInitializeError {
+        let inner = StreamableHttpError::<reqwest::Error>::AuthRequired(AuthRequiredError::new(
+            "Bearer realm=\"OAuth\"".to_string(),
+        ));
+        ClientInitializeError::TransportError {
+            error: DynamicTransportError::from_parts(
+                "streamable-http",
+                std::any::TypeId::of::<StreamableHttpClientTransport<reqwest::Client>>(),
+                Box::new(inner),
+            ),
+            context: "send initialize request".into(),
+        }
+    }
+
+    #[test]
+    fn retry_challenge_retries_401_when_fallback_available() {
+        assert_eq!(
+            retry_challenge(&challenge_error(), true).as_deref(),
+            Some("Bearer realm=\"OAuth\"")
+        );
+    }
+
+    #[test]
+    fn retry_challenge_does_not_retry_without_fallback() {
+        assert_eq!(retry_challenge(&challenge_error(), false), None);
+    }
+
+    #[test]
+    fn retry_challenge_does_not_retry_non_auth_failures() {
+        let err = ClientInitializeError::ConnectionClosed("gone".to_string());
+        assert_eq!(retry_challenge(&err, true), None);
+    }
 
     #[test]
     fn proxied_client_info_preserves_capabilities_and_tags_name() {
